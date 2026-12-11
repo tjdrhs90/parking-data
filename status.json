@@ -1,7 +1,8 @@
 {
-  "checkedAt": "2026-12-11T17:18:06Z",
-  "result": "failed",
+  "checkedAt": "2026-12-11T21:22:08Z",
+  "result": "updated",
   "source": "api",
-  "message": "DATA_GO_KR_KEY 가 없음",
-  "version": 2026121200
+  "version": 2026121201,
+  "parking": 18947,
+  "ev": 101283
 }
