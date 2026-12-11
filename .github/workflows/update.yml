@@ -1,0 +1,50 @@
+name: 월간 데이터 갱신
+
+on:
+  schedule:
+    - cron: "0 0 5 * *"   # 매월 5일 09:00 KST (포털이 기관 등록분을 매월 초 병합)
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 테스트
+        run: |
+          pip install -q pytest
+          pytest -q
+      - name: 수집·검증·출력
+        id: build
+        continue-on-error: true
+        # 키는 Secrets 에서만. 스크립트는 요청 URL·키를 출력하지 않는다.
+        run: python scripts/build_data.py
+        env:
+          DATA_GO_KR_KEY: ${{ secrets.DATA_GO_KR_KEY }}
+      - name: 커밋 (실패해도 status.json 은 남겨 60일 비활성 정지를 막는다)
+        run: |
+          git config user.name "parking-data-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A v1 status.json
+          if git diff --cached --quiet; then
+            echo "변경 없음"
+          else
+            git commit -q -m "데이터 확인 $(date -u +%F): ${{ steps.build.outcome }}"
+            git push
+          fi
+      - name: 수집 실패면 실행을 실패로 표시(소유자에게 메일)
+        if: steps.build.outcome == 'failure'
+        run: |
+          echo "갱신 실패 — status.json 의 message 를 본다. 데이터 파일은 그대로다."
+          exit 1
