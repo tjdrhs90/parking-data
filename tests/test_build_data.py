@@ -95,8 +95,8 @@ def test_ids_are_stable_across_runs():
 
 def test_ev_grouping():
     rows = {r[0]: r for r in bd.normalize_ev(ev_items())}
-    c = lambda r, n: r[schema.EV_COLS.index(n)]  # noqa: E731
-    assert set(rows) == {"TEST0001", "TEST0002"}  # 삭제·좌표 오류 제외
+    c = lambda r, n: r[schema.EV_ROW_COLS.index(n)]  # noqa: E731
+    assert set(rows) == {"TEST0001", "TEST0002", "TEST0005"}  # 삭제·좌표 오류 제외
     a = rows["TEST0001"]
     assert (c(a, "fast"), c(a, "slow"), c(a, "maxKw")) == (2, 1, 100)
     assert c(a, "parkingFree") == "Y" and c(a, "zcode") == 28
@@ -104,6 +104,27 @@ def test_ev_grouping():
     assert (c(b, "fast"), c(b, "slow"), c(b, "maxKw")) == (0, 1, 7)  # output 없으면 powerType 에서
     assert c(b, "parkingFree") is None
     assert c(b, "busiCall") is None
+
+
+def test_ev_limit_normalized():
+    rows = {r[0]: r for r in bd.normalize_ev(ev_items())}
+    c = lambda r, n: r[schema.EV_ROW_COLS.index(n)]  # noqa: E731
+    # N·필드 없음·이상값(X) 이 섞이면 N — 이상값을 Y 로 올리지 않는다
+    assert (c(rows["TEST0001"], "limitYn"), c(rows["TEST0001"], "limitDetail")) == ("N", None)
+    # 소문자 y 도 Y
+    assert c(rows["TEST0002"], "limitYn") == "Y"
+    assert c(rows["TEST0002"], "limitDetail") == "입주민 외 이용 제한"
+    # 한 대라도 Y 면 충전소는 Y, 사유는 빈 칸이 아닌 첫 값
+    assert (c(rows["TEST0005"], "limitYn"), c(rows["TEST0005"], "limitDetail")) == ("Y", "직원 전용")
+    assert bd._yn("") is None and bd._yn(None) is None and bd._yn(" n ") == "N"
+
+
+def test_split_ev_keeps_ev_json_contract():
+    base, lim = bd.split_ev(bd.normalize_ev(ev_items()))
+    # ev.json 은 옛 앱이 읽는 14열 그대로
+    assert all(len(r) == len(schema.EV_COLS) for r in base)
+    # 제한(Y)이거나 사유가 있는 곳만 따로
+    assert lim == [["TEST0002", "Y", "입주민 외 이용 제한"], ["TEST0005", "Y", "직원 전용"]]
 
 
 def test_service_error_is_reported_without_url():
@@ -127,7 +148,7 @@ def test_overrides_patch_hide_and_stale():
         "parking": {"115-2-000017@3150000": {"baseFee": 100, "_why": "test"},
                     "115-2-000017@B551000": {"fee": 1},
                     "없는ID": {"fee": 1}},
-        "ev": {"TEST0002": {"parkingFree": "N"}},
+        "ev": {"TEST0002": {"parkingFree": "N"}, "TEST0001": {"limitYn": "Y", "_why": "현장 확인"}},
         "hide": {"parking": ["999-1-000003@1"], "ev": []},
     }
     stale = bd.apply_overrides(p, e, ov)
@@ -135,6 +156,7 @@ def test_overrides_patch_hide_and_stale():
     assert col(rows["115-2-000017@3150000"], "baseFee") == 100
     assert "999-1-000003@1" not in rows
     assert {r[0]: r for r in e}["TEST0002"][schema.EV_COLS.index("parkingFree")] == "N"
+    assert {r[0]: r for r in e}["TEST0001"][schema.EV_ROW_COLS.index("limitYn")] == "Y"  # 제한도 정정 가능
     assert any("B551000" in s and "같아짐" in s for s in stale)
     assert any("없는ID" in s for s in stale)
     assert all("_why" not in json.dumps(r, ensure_ascii=False) for r in p)
@@ -155,6 +177,9 @@ def test_validate_rules():
     miss = [list(r) for r in p]
     miss[0][schema.PARKING_COLS.index("name")] = ""
     assert any("누락" in x for x in bd.validate(miss, e, {}, min_parking=1))
+    bad = [list(r) for r in e]
+    bad[0][schema.EV_ROW_COLS.index("limitYn")] = "yes"  # 정정값 오타
+    assert any("limitYn" in x for x in bd.validate(p, bad, {}, min_parking=1))
 
 
 def test_next_version():
@@ -191,9 +216,15 @@ def test_api_run_then_unchanged(repo, monkeypatch, capsys):
     assert bd.run(["--root", str(repo), "--min-parking", "1"], now=NOW) == 0
     v1 = json.loads((repo / "v1/version.json").read_text())
     assert v1["schema"] == 1 and v1["version"] == 2026120500
-    assert v1["parking"]["count"] == 5 and v1["ev"]["count"] == 2
+    assert v1["parking"]["count"] == 5 and v1["ev"]["count"] == 3
+    # 옛 앱 계약: ev.json 열은 그대로, 제한은 별도 파일과 version.json 의 evLimit
+    ev = json.loads((repo / "v1/ev.json").read_text())
+    assert ev["cols"] == schema.EV_COLS and all(len(r) == len(schema.EV_COLS) for r in ev["rows"])
+    lb = (repo / "v1/ev_limit.json").read_bytes()
+    assert json.loads(lb)["cols"] == schema.EV_LIMIT_COLS
+    assert v1["evLimit"]["count"] == 2 and v1["evLimit"]["sha256"] == bd.sha256(lb)
     assert calls[0]["serviceKey"] == FAKE_KEY and calls[0]["type"] == "json"
-    before = {f: (repo / "v1" / f).read_bytes() for f in ("parking.json", "ev.json", "version.json")}
+    before = {f: (repo / "v1" / f).read_bytes() for f in ("parking.json", "ev.json", "ev_limit.json", "version.json")}
 
     # P-2: 같은 데이터로 다시 돌리면 데이터·version 그대로, status 만 바뀐다
     assert bd.run(["--root", str(repo), "--min-parking", "1"],
@@ -262,5 +293,18 @@ def test_csv_mode_keeps_existing_ev(repo):
     bd.run(["--root", str(repo), "--min-parking", "1", "--from-csv", str(FIX / "parking_sample.csv"),
             "--ev-xml", str(repo / "x.xml")], now=NOW)
     ev_before = (repo / "v1/ev.json").read_bytes()
+    lim_before = (repo / "v1/ev_limit.json").read_bytes()
     bd.run(["--root", str(repo), "--min-parking", "1", "--from-csv", str(FIX / "parking_sample.csv")], now=NOW)
     assert (repo / "v1/ev.json").read_bytes() == ev_before
+    assert (repo / "v1/ev_limit.json").read_bytes() == lim_before  # 제한 정보도 잃지 않는다
+
+
+def test_first_run_after_limit_adds_file(repo):
+    # 제한 파일이 없던 옛 v1(배포 중인 형태)에서 CSV 모드로 돌려도 충전소는 그대로, 제한 파일은 빈 채로 생긴다
+    (repo / "v1").mkdir()
+    rows = [r[:len(schema.EV_COLS)] for r in bd.normalize_ev(ev_items())]
+    (repo / "v1/ev.json").write_bytes(bd.dump({"cols": schema.EV_COLS, "rows": rows}))
+    assert bd.run(["--root", str(repo), "--min-parking", "1",
+                   "--from-csv", str(FIX / "parking_sample.csv")], now=NOW) == 0
+    assert json.loads((repo / "v1/ev.json").read_text())["rows"] == rows
+    assert json.loads((repo / "v1/ev_limit.json").read_text())["rows"] == []

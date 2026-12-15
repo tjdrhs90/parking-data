@@ -7,6 +7,7 @@
 | `v1/version.json` | 스키마 번호·데이터 버전(`YYYYMMDDNN`)·건수·sha256 |
 | `v1/parking.json` | 전국 주차장(`cols`/`rows` 열 배열) |
 | `v1/ev.json` | 전기차 충전소(충전소 단위로 묶음) |
+| `v1/ev_limit.json` | 충전소 이용 제한(`limitYn`·`limitDetail`) — 제한이거나 사유가 있는 곳만 |
 | `status.json` | 마지막 실행 시각·결과(앱은 읽지 않음) |
 | `overrides.json` | 오류 제보로 확인한 정정값·숨길 ID |
 

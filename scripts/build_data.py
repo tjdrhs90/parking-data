@@ -358,8 +358,18 @@ def _ev_kw(r: dict) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _yn(v) -> str | None:
+    """'Y'·'y'·'N' → 'Y'·'N'. 그 밖(빈 칸·이상값)은 None — 모름과 N 을 섞지 않는다."""
+    s = _s(v).upper()
+    return s if s in ("Y", "N") else None
+
+
 def normalize_ev(raw: list[dict]) -> list[list]:
-    """충전기 행 → 충전소(statId) 단위 rows. statId 로 정렬."""
+    """충전기 행 → 충전소(statId) 단위 rows(schema.EV_ROW_COLS). statId 로 정렬.
+
+    이용 제한(limitYn)은 충전기마다 올 수 있어, 한 대라도 Y 면 충전소를 Y 로 본다
+    (일부만 막힌 곳도 일반 이용자가 헛걸음할 수 있어서). 사유는 처음 나온 값을 쓴다.
+    """
     by: dict[str, dict] = {}
     for r in raw:
         if _s(r.get("delYn")).upper() == "Y":
@@ -386,7 +396,14 @@ def normalize_ev(raw: list[dict]) -> list[list]:
                 "parkingFree": pf if pf in ("Y", "N") else None,
                 "note": _s(r.get("note")) or None,
                 "zcode": _int(r.get("zcode")),
+                "limitYn": None,
+                "limitDetail": None,
             }
+        lim = _yn(r.get("limitYn"))
+        if lim == "Y" or (lim == "N" and st["limitYn"] is None):
+            st["limitYn"] = lim
+        if not st["limitDetail"]:
+            st["limitDetail"] = _s(r.get("limitDetail")) or None
         if _s(r.get("chgerType")).zfill(2) in schema.EV_SLOW_TYPES:
             st["slow"] += 1
         else:
@@ -394,7 +411,7 @@ def normalize_ev(raw: list[dict]) -> list[list]:
         kw = _ev_kw(r)
         if kw and (st["maxKw"] is None or kw > st["maxKw"]):
             st["maxKw"] = kw
-    rows = [[st[c] for c in schema.EV_COLS] for st in by.values() if st["name"]]
+    rows = [[st[c] for c in schema.EV_ROW_COLS] for st in by.values() if st["name"]]
     rows.sort(key=lambda x: x[0])
     return rows
 
@@ -404,7 +421,7 @@ def normalize_ev(raw: list[dict]) -> list[list]:
 def apply_overrides(parking: list[list], ev: list[list], ov: dict) -> list[str]:
     """overrides.json 을 제자리에서 적용한다. 원천과 같아진 정정값 목록을 돌려준다."""
     stale: list[str] = []
-    for kind, rows, cols in (("parking", parking, schema.PARKING_COLS), ("ev", ev, schema.EV_COLS)):
+    for kind, rows, cols in (("parking", parking, schema.PARKING_COLS), ("ev", ev, schema.EV_ROW_COLS)):
         idx = {r[0]: r for r in rows}
         for rid, patch in (ov.get(kind) or {}).items():
             row = idx.get(rid)
@@ -445,6 +462,11 @@ def validate(parking: list[list], ev: list[list], prev: dict, *,
         miss = sum(1 for r in rows if any(r[i] in (None, "") for i in need))
         if miss:
             errs.append(f"{kind} 필수 필드 누락 {miss}건")
+    # 정정값(overrides.json)에 손으로 넣은 오타가 그대로 나가지 않게
+    li = schema.EV_ROW_COLS.index("limitYn")
+    bad = sum(1 for r in ev if len(r) > li and r[li] not in ("Y", "N", None))
+    if bad:
+        errs.append(f"충전소 limitYn 값 이상 {bad}건")
     return errs
 
 
@@ -475,14 +497,43 @@ def load_prev(out_dir: Path) -> dict:
             "ev": v.get("ev", {}).get("count", 0)}
 
 
+def split_ev(ev: list[list]) -> tuple[list[list], list[list]]:
+    """충전소 행(EV_ROW_COLS) → (ev.json rows, ev_limit.json rows).
+
+    ev_limit 에는 제한(Y)이거나 사유가 있는 충전소만 넣는다. 앱은 N·없음을 똑같이 다루고
+    (문구로 추정), 10만 곳을 다 넣으면 파일만 커진다.
+    """
+    n = len(schema.EV_COLS)
+    base = [r[:n] for r in ev]
+    lim = [[r[0], *r[n:n + len(schema.EV_LIMIT_FIELDS)]] for r in ev
+           if len(r) > n and (r[n] == "Y" or r[n + 1])]
+    return base, lim
+
+
+def load_existing_ev(out_dir: Path) -> list[list]:
+    """이미 낸 ev.json + ev_limit.json → EV_ROW_COLS 행(CSV 모드에서 충전소를 그대로 둘 때)."""
+    ef, lf = out_dir / "ev.json", out_dir / "ev_limit.json"
+    if not ef.exists():
+        return []
+    rows = json.loads(ef.read_text("utf-8"))["rows"]
+    lim: dict[str, list] = {}
+    if lf.exists():
+        lim = {r[0]: r[1:] for r in json.loads(lf.read_text("utf-8"))["rows"]}
+    blank = [None] * len(schema.EV_LIMIT_FIELDS)
+    return [list(r) + list(lim.get(r[0], blank)) for r in rows]
+
+
 def write_outputs(out_dir: Path, parking: list[list], ev: list[list], now: dt.datetime) -> dict:
     """바뀐 게 있으면 데이터·version 을 쓰고 결과를 돌려준다. 같으면 아무것도 안 쓴다."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    ev_base, ev_lim = split_ev(ev)
     pb = dump({"cols": schema.PARKING_COLS, "rows": parking})
-    eb = dump({"cols": schema.EV_COLS, "rows": ev})
+    eb = dump({"cols": schema.EV_COLS, "rows": ev_base})
+    lb = dump({"cols": schema.EV_LIMIT_COLS, "rows": ev_lim})
     pf, ef, vf = out_dir / "parking.json", out_dir / "ev.json", out_dir / "version.json"
-    same = pf.exists() and ef.exists() and vf.exists() \
-        and pf.read_bytes() == pb and ef.read_bytes() == eb
+    lf = out_dir / "ev_limit.json"
+    same = pf.exists() and ef.exists() and vf.exists() and lf.exists() \
+        and pf.read_bytes() == pb and ef.read_bytes() == eb and lf.read_bytes() == lb
     prev = load_prev(out_dir)
     if same:
         return {"changed": False, "version": prev.get("version")}
@@ -494,9 +545,11 @@ def write_outputs(out_dir: Path, parking: list[list], ev: list[list], now: dt.da
         "generatedAt": now.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "parking": {"count": len(parking), "referenceDateMax": max(refs) if refs else None,
                     "sha256": sha256(pb), "bytes": len(pb)},
-        "ev": {"count": len(ev), "sha256": sha256(eb), "bytes": len(eb)},
+        "ev": {"count": len(ev_base), "sha256": sha256(eb), "bytes": len(eb)},
+        # 옛 앱은 모르는 키라 무시한다. 새 앱은 이 sha256 으로 ev_limit.json 짝을 맞춘다.
+        "evLimit": {"count": len(ev_lim), "sha256": sha256(lb), "bytes": len(lb)},
     })
-    for path, b in ((pf, pb), (ef, eb)):
+    for path, b in ((pf, pb), (ef, eb), (lf, lb)):
         tmp = path.with_suffix(".tmp")
         tmp.write_bytes(b)
         tmp.replace(path)
@@ -540,8 +593,7 @@ def run(argv: list[str] | None = None, now: dt.datetime | None = None) -> int:
                     raw_e.extend(parse_ev_page(f.read_bytes())[0])
                 ev = normalize_ev(raw_e)
             else:
-                ef = out_dir / "ev.json"
-                ev = json.loads(ef.read_text("utf-8"))["rows"] if ef.exists() else []
+                ev = load_existing_ev(out_dir)
             require_ev = False
         else:
             key = os.environ.get("DATA_GO_KR_KEY", "").strip()

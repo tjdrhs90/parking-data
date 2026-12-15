@@ -19,6 +19,16 @@ EV_COLS = [
     "fast", "slow", "maxKw", "parkingFree", "note", "zcode",
 ]
 
+# 충전소 이용 제한(API limitYn·limitDetail). ev.json 에 열을 덧붙이지 않고 별도 파일
+# v1/ev_limit.json 으로 낸다. 이미 깔린 앱(2026-12 1.0.0)은 ev.json 열 개수·순서가 상수와
+# 정확히 같아야 읽고, 다르면 갱신 전체를 버린다. 열을 붙이거나 SCHEMA 를 올리면 옛 앱은
+# 다음 앱 업데이트 전까지 새 주차장·충전소 데이터를 영영 못 받는다. 별도 파일은 옛 앱이 모르고
+# 지나가니 ev.json 계약을 그대로 둔 채 새 앱만 제한 정보를 읽는다.
+EV_LIMIT_FIELDS = ["limitYn", "limitDetail"]
+EV_LIMIT_COLS = ["statId"] + EV_LIMIT_FIELDS
+# 수집·정정값·검증 단계에서 쓰는 충전소 행의 열. 출력할 때 EV_COLS 와 EV_LIMIT_COLS 로 나눈다.
+EV_ROW_COLS = EV_COLS + EV_LIMIT_FIELDS
+
 # 주차장구분
 SE = {"공영": 1, "민영": 2}
 # 주차장유형
