@@ -15,13 +15,16 @@
 from __future__ import annotations
 
 import argparse
+import collections
 import csv
 import datetime as dt
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
+import statistics
 import sys
 import time
 import urllib.error
@@ -440,6 +443,69 @@ def apply_overrides(parking: list[list], ev: list[list], ov: dict) -> list[str]:
     return stale
 
 
+# ───────────────────────── 엉뚱한 좌표 ─────────────────────────
+
+# 원천이 새 행정구역 이름과 옛 이름을 섞어 쓴다. 자치구 이름(중구·서구)은 도시마다 겹쳐 시도를 붙여야 한다.
+_SIDO = {"광주광역시": "전남광주통합특별시", "전라남도": "전남광주통합특별시",
+         "전라북도": "전북특별자치도", "강원도": "강원특별자치도", "제주도": "제주특별자치도"}
+MISPLACED_KM = 10        # 그 시군구 한가운데에서 이만큼 넘게 떨어졌고
+MISPLACED_NEAR = 100     # 둘레 약 15km 칸에 시설이 이만큼 있는데
+MISPLACED_OWN = 2        # 같은 시군구는 자기까지 이 수 이하이면 좌표가 틀린 것으로 본다
+
+
+def region_of(addr) -> str | None:
+    t = (addr or "").split()
+    if len(t) < 2 or t[0][-1] not in "도시":
+        return None
+    if t[0] == "세종특별자치시":
+        return t[0]
+    if t[1][-1] in "시군":
+        return t[1]
+    if t[1][-1] == "구":
+        return f"{_SIDO.get(t[0], t[0])} {t[1]}"
+    return None
+
+
+def drop_misplaced(parking: list[list], ev: list[list]) -> list[str]:
+    """주소와 좌표가 서로 다른 지역을 가리키는 곳을 제자리에서 뺀다. 뺀 id 를 돌려준다.
+
+    포천 아파트의 충전소가 나주에, 여러 곳이 서울시청 한 점에 찍혀 온다. 지도에서 그것을 믿고 가면 헛걸음한다.
+    거리만 보면 섬·넓은 군(백령도·성산읍)이 걸리므로, 이웃 시설에 같은 시군구가 거의 없을 때만 뺀다.
+    이웃이 적은 외딴 곳은 판단하지 않고 둔다. 손으로 고친 좌표가 이기도록 정정값 다음에 부른다.
+    """
+    pc, ec = schema.PARKING_COLS, schema.EV_ROW_COLS
+    sets = [(rows, cols.index("lat"), cols.index("lng"), cols.index("addr"))
+            for rows, cols in ((parking, pc), (ev, ec))]
+    grid: dict[tuple, collections.Counter] = collections.defaultdict(collections.Counter)
+    region: dict[str, list] = collections.defaultdict(list)
+    for rows, la, ln, ad in sets:
+        for r in rows:
+            k = region_of(r[ad])
+            if k:
+                grid[int(r[la] * 20), int(r[ln] * 20)][k] += 1
+                region[k].append((r[la], r[ln]))
+    center = {k: (statistics.median(p[0] for p in v), statistics.median(p[1] for p in v))
+              for k, v in region.items() if len(v) >= 8}
+    dropped: list[str] = []
+    for rows, la, ln, ad in sets:
+        keep = []
+        for r in rows:
+            k = region_of(r[ad])
+            if k in center:
+                clat, clng = center[k]
+                km = 111.2 * math.hypot(r[la] - clat, (r[ln] - clng) * math.cos(math.radians(clat)))
+                if km > MISPLACED_KM:
+                    a, b = int(r[la] * 20), int(r[ln] * 20)
+                    cells = [grid[c] for c in ((a + x, b + y) for x in (-1, 0, 1) for y in (-1, 0, 1)) if c in grid]
+                    if sum(c[k] for c in cells) <= MISPLACED_OWN \
+                            and sum(sum(c.values()) for c in cells) >= MISPLACED_NEAR:
+                        dropped.append(r[0])
+                        continue
+            keep.append(r)
+        rows[:] = keep
+    return dropped
+
+
 # ───────────────────────── 검증 ─────────────────────────
 
 def validate(parking: list[list], ev: list[list], prev: dict, *,
@@ -612,6 +678,9 @@ def run(argv: list[str] | None = None, now: dt.datetime | None = None) -> int:
         stale = apply_overrides(parking, ev, ov)
         for s in stale:
             print(f"  정리할 정정값: {s}")
+        gone = drop_misplaced(parking, ev)
+        if gone:
+            print(f"  주소와 좌표가 다른 지역이라 뺀 곳: {len(gone)}")
 
         errs = validate(parking, ev, prev, min_parking=args.min_parking, require_ev=require_ev)
         if errs:

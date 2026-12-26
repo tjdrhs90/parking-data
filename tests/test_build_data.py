@@ -164,6 +164,39 @@ def test_overrides_patch_hide_and_stale():
 
 # ───────── 검증 ─────────
 
+def _ev_at(sid, lat, lng, addr):
+    row = [None] * len(schema.EV_ROW_COLS)
+    for k, v in {"statId": sid, "name": sid, "lat": lat, "lng": lng, "addr": addr}.items():
+        row[schema.EV_ROW_COLS.index(k)] = v
+    return row
+
+
+def _town(prefix, n, lat, lng, addr):
+    return [_ev_at(f"{prefix}{i}", lat + i % 10 * 0.001, lng + i // 10 * 0.001, addr) for i in range(n)]
+
+
+def test_drop_misplaced_only_when_neighbours_disagree():
+    ev = _town("N", 120, 35.01, 126.78, "전남광주통합특별시 나주시 빛가람로 1")
+    ev += _town("P", 20, 37.89, 127.20, "경기도 포천시 중앙로 1")
+    # 섬: 본토에서 멀지만 이웃이 적어 판단하지 않는다
+    ev += [_ev_at("ISLAND", 37.95, 124.72, "경기도 포천시 섬길 1")]
+    # 시 경계 너머에 여럿 모여 있는 곳: 진짜 그 자리다
+    ev += [_ev_at(f"EDGE{i}", 35.02, 126.79, "경상북도 고령군 다산면 1") for i in range(4)]
+    ev += _town("G", 20, 35.72, 128.26, "경상북도 고령군 대가야읍 1")
+    ev += [_ev_at("WRONG", 35.017, 126.78, "경기도 포천시 용정경제로 29")]
+    ev += [_ev_at("NOADDR", 35.017, 126.78, None)]
+    n = len(ev)
+    assert bd.drop_misplaced([], ev) == ["WRONG"]
+    assert len(ev) == n - 1
+
+
+def test_region_names_old_and_new():
+    assert bd.region_of("전라남도 해남군 해남읍 1") == bd.region_of("전남광주통합특별시 해남군 해남읍 1")
+    assert bd.region_of("대구광역시 서구 1") != bd.region_of("대전광역시 서구 1")
+    assert bd.region_of("광주광역시 서구 1") == bd.region_of("전남광주통합특별시 서구 1")
+    assert bd.region_of("") is None and bd.region_of("주소미상") is None
+
+
 def test_validate_rules():
     p = bd.normalize_parking(parking_items())
     e = bd.normalize_ev(ev_items())
